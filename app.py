@@ -588,12 +588,13 @@ with col_refresh:
         st.rerun()
 
 # --- MAIN NAVIGATION TABS ---
-tab_fleet, tab_book, tab_clients, tab_finance, tab_settings = st.tabs(
+tab_fleet, tab_book, tab_clients, tab_finance, tab_analytics, tab_settings = st.tabs(
     [
         "🟢 Live Fleet & Schedule",
         "➕ New Booking",
         "👥 Clients & Outreach",
         "💰 Profit, Expenses & Excel",
+        "📊 Past Clients & Analytics",
         "⚙️ Settings (No-Code)",
     ]
 )
@@ -1029,6 +1030,83 @@ with tab_clients:
                         st.success("Client updated!")
                         st.rerun()
 
+    st.markdown("---")
+    with st.expander("🗑️ Delete Existing Client"):
+        if not clients:
+            st.info("No clients found.")
+        else:
+            client_options = {
+                f"{client.get('full_name') or 'Unknown'} ({client.get('phone') or 'N/A'}) — ID: {client['id']}": client["id"]
+                for client in clients
+            }
+            selected_client_label = st.selectbox(
+                "Select client to delete",
+                list(client_options.keys()),
+                key="delete_client_select",
+            )
+            selected_client_id = client_options[selected_client_label]
+            selected_client_bookings = [
+                booking
+                for booking in bookings
+                if booking.get("client_id") == selected_client_id
+            ]
+            delete_their_bookings = st.checkbox(
+                f"Also permanently delete all {len(selected_client_bookings)} linked booking(s)",
+                value=False,
+                key=f"delete_client_bookings_{selected_client_id}",
+            )
+            if selected_client_bookings and not delete_their_bookings:
+                st.warning(
+                    "This client has linked bookings. Select the option above to delete "
+                    "the bookings too; otherwise the client cannot be deleted."
+                )
+            confirm_client_delete = st.checkbox(
+                "I understand this permanently deletes the selected client and cannot be undone.",
+                key=f"confirm_client_delete_{selected_client_id}",
+            )
+            if st.button(
+                "🚨 Permanently Delete Client",
+                type="primary",
+                key=f"btn_delete_client_{selected_client_id}",
+                disabled=(
+                    not confirm_client_delete
+                    or (bool(selected_client_bookings) and not delete_their_bookings)
+                ),
+            ):
+                if selected_client_bookings:
+                    active_console_ids = {
+                        booking["console_id"]
+                        for booking in selected_client_bookings
+                        if booking.get("booking_status") == "Active"
+                    }
+                    supabase.table("bookings").delete().eq(
+                        "client_id", selected_client_id
+                    ).execute()
+                    for console_id in active_console_ids:
+                        other_active_booking = any(
+                            booking.get("client_id") != selected_client_id
+                            and booking.get("console_id") == console_id
+                            and booking.get("booking_status") == "Active"
+                            for booking in bookings
+                        )
+                        console = next(
+                            (item for item in consoles if item["id"] == console_id),
+                            None,
+                        )
+                        if (
+                            console
+                            and console["status"] == "Rented"
+                            and not other_active_booking
+                        ):
+                            supabase.table("consoles").update(
+                                {"status": "Available"}
+                            ).eq("id", console_id).execute()
+                supabase.table("clients").delete().eq(
+                    "id", selected_client_id
+                ).execute()
+                st.cache_data.clear()
+                st.rerun()
+
 # ==========================================
 # TAB 4: FINANCE, PROFIT & EXCEL EXPORT
 # ==========================================
@@ -1117,6 +1195,199 @@ with tab_finance:
         else:
             st.info("No expenses recorded for this period.")
 
+        with st.expander("🗑️ Delete an Expense"):
+            if not expenses:
+                st.info("No expenses are available to delete.")
+            else:
+                expense_options = {
+                    f"#{expense['id']} | {expense.get('expense_date', '')} | "
+                    f"{expense.get('category', '')} | ₹{float(expense.get('amount') or 0):,.0f} | "
+                    f"{expense.get('description') or ''}": expense["id"]
+                    for expense in expenses
+                }
+                selected_expense_label = st.selectbox(
+                    "Select expense to delete",
+                    list(expense_options.keys()),
+                    key="delete_expense_select",
+                )
+                selected_expense_id = expense_options[selected_expense_label]
+                confirm_expense_delete = st.checkbox(
+                    "I understand this permanently removes the expense from Net Profit.",
+                    key=f"confirm_expense_delete_{selected_expense_id}",
+                )
+                if st.button(
+                    "Permanently Delete Expense",
+                    type="primary",
+                    key=f"btn_delete_expense_{selected_expense_id}",
+                    disabled=not confirm_expense_delete,
+                ):
+                    supabase.table("expenses").delete().eq(
+                        "id", selected_expense_id
+                    ).execute()
+                    st.cache_data.clear()
+                    st.rerun()
+
+    st.divider()
+    st.subheader("🛠️ Manage, Edit or Delete Bookings")
+    if not bookings:
+        st.info("No bookings are available to manage.")
+    else:
+        booking_options = {}
+        booking_by_id = {booking["id"]: booking for booking in bookings}
+        for booking in bookings:
+            client_info = booking.get("clients") or {}
+            console_info = booking.get("consoles") or {}
+            booking_options[
+                f"#{booking['id']} | {client_info.get('full_name') or 'Unknown'} | "
+                f"{console_info.get('name') or ''} | "
+                f"₹{float(booking.get('final_rental_price') or 0):,.0f} | "
+                f"{booking.get('booking_status') or 'Unknown'}"
+            ] = booking["id"]
+        selected_booking_label = st.selectbox(
+            "Select a booking to edit or delete",
+            list(booking_options.keys()),
+            key="manage_booking_select",
+        )
+        selected_booking_id = booking_options[selected_booking_label]
+        selected_booking = booking_by_id[selected_booking_id]
+
+        col_edit_booking, col_delete_booking = st.columns([2, 1])
+        with col_edit_booking:
+            current_standard_price = float(selected_booking.get("standard_price") or 0)
+            current_final_price = float(selected_booking.get("final_rental_price") or 0)
+            current_discount = max(
+                0.0, current_standard_price - current_final_price
+            )
+            current_status = selected_booking.get("booking_status") or "Active"
+            status_options = ["Active", "Upcoming", "Completed", "Cancelled"]
+            if current_status not in status_options:
+                status_options.insert(0, current_status)
+
+            with st.form(f"edit_booking_finance_{selected_booking_id}"):
+                new_standard_price = st.number_input(
+                    "Standard Price (₹)",
+                    min_value=0.0,
+                    value=current_standard_price,
+                    step=100.0,
+                )
+                new_discount = st.number_input(
+                    "Discount Given (₹)",
+                    min_value=0.0,
+                    value=current_discount,
+                    step=50.0,
+                )
+                new_final_price = max(0.0, new_standard_price - new_discount)
+                st.caption(f"Final rental price after discount: ₹{new_final_price:,.0f}")
+                new_discount_reason = st.text_input(
+                    "Discount Reason",
+                    value=selected_booking.get("discount_reason") or "",
+                )
+                new_booking_status = st.selectbox(
+                    "Booking Status",
+                    status_options,
+                    index=status_options.index(current_status),
+                )
+                if st.form_submit_button("💾 Save Booking Changes"):
+                    if new_discount > new_standard_price:
+                        st.error("Discount cannot exceed the standard price.")
+                    else:
+                        supabase.table("bookings").update(
+                            {
+                                "standard_price": new_standard_price,
+                                "final_rental_price": new_final_price,
+                                "discount_reason": new_discount_reason,
+                                "booking_status": new_booking_status,
+                            }
+                        ).eq("id", selected_booking_id).execute()
+
+                        if current_status == "Active" and new_booking_status != "Active":
+                            other_active_booking = any(
+                                booking["id"] != selected_booking_id
+                                and booking.get("console_id")
+                                == selected_booking.get("console_id")
+                                and booking.get("booking_status") == "Active"
+                                for booking in bookings
+                            )
+                            console = next(
+                                (
+                                    item
+                                    for item in consoles
+                                    if item["id"] == selected_booking.get("console_id")
+                                ),
+                                None,
+                            )
+                            if (
+                                console
+                                and console["status"] == "Rented"
+                                and not other_active_booking
+                            ):
+                                supabase.table("consoles").update(
+                                    {"status": "Available"}
+                                ).eq("id", console["id"]).execute()
+                        elif (
+                            current_status != "Active"
+                            and new_booking_status == "Active"
+                        ):
+                            console = next(
+                                (
+                                    item
+                                    for item in consoles
+                                    if item["id"] == selected_booking.get("console_id")
+                                ),
+                                None,
+                            )
+                            if console and console["status"] != "Maintenance":
+                                supabase.table("consoles").update(
+                                    {"status": "Rented"}
+                                ).eq("id", console["id"]).execute()
+
+                        st.cache_data.clear()
+                        st.rerun()
+
+        with col_delete_booking:
+            st.warning(
+                "Deleting permanently removes this booking from rental earnings."
+            )
+            confirm_booking_delete = st.checkbox(
+                "I understand this booking cannot be restored.",
+                key=f"confirm_booking_delete_{selected_booking_id}",
+            )
+            if st.button(
+                "🗑️ Delete This Booking",
+                type="primary",
+                key=f"btn_delete_booking_{selected_booking_id}",
+                disabled=not confirm_booking_delete,
+            ):
+                supabase.table("bookings").delete().eq(
+                    "id", selected_booking_id
+                ).execute()
+                if selected_booking.get("booking_status") == "Active":
+                    other_active_booking = any(
+                        booking["id"] != selected_booking_id
+                        and booking.get("console_id")
+                        == selected_booking.get("console_id")
+                        and booking.get("booking_status") == "Active"
+                        for booking in bookings
+                    )
+                    console = next(
+                        (
+                            item
+                            for item in consoles
+                            if item["id"] == selected_booking.get("console_id")
+                        ),
+                        None,
+                    )
+                    if (
+                        console
+                        and console["status"] == "Rented"
+                        and not other_active_booking
+                    ):
+                        supabase.table("consoles").update(
+                            {"status": "Available"}
+                        ).eq("id", console["id"]).execute()
+                st.cache_data.clear()
+                st.rerun()
+
     st.divider()
     st.markdown("#### 📥 Download Complete Business Data (Excel)")
     excel_bytes = generate_excel_backup(consoles, clients, bookings, expenses)
@@ -1129,7 +1400,154 @@ with tab_finance:
     )
 
 # ==========================================
-# TAB 5: NO-CODE SETTINGS (FOR YOUR FRIEND)
+# TAB 5: PAST CLIENTS & ANALYTICS
+# ==========================================
+with tab_analytics:
+    st.header("📊 Past Clients & Monthly Revenue Analytics")
+
+    if not bookings:
+        st.info("No booking history found yet.")
+    else:
+        history_rows = []
+        for booking in bookings:
+            client_info = booking.get("clients") or {}
+            console_info = booking.get("consoles") or {}
+            history_rows.append(
+                {
+                    "Booking ID": booking.get("id"),
+                    "Client ID": booking.get("client_id"),
+                    "Client Name": client_info.get("full_name")
+                    or f"Client #{booking.get('client_id', 'Unknown')}",
+                    "Phone": client_info.get("phone") or "",
+                    "Console": console_info.get("name") or "",
+                    "Package": booking.get("package_label") or "",
+                    "Start Date": booking.get("start_datetime") or "",
+                    "Return Date": booking.get("end_datetime") or "",
+                    "Final Rent (₹)": booking.get("final_rental_price") or 0,
+                    "Booking Status": booking.get("booking_status") or "Unknown",
+                    "Payment Status": booking.get("payment_status") or "",
+                }
+            )
+
+        history_df = pd.DataFrame(history_rows)
+        parsed_dates = pd.to_datetime(
+            history_df["Start Date"], errors="coerce", utc=True
+        ).dt.tz_convert(IST)
+        history_df["Month"] = parsed_dates.dt.strftime("%Y-%m")
+
+        filter_month, filter_status, filter_search = st.columns(3)
+        months = ["All"] + sorted(
+            history_df["Month"].dropna().unique().tolist(),
+            reverse=True,
+        )
+        with filter_month:
+            selected_history_month = st.selectbox(
+                "Filter by Month",
+                months,
+                key="history_month_filter",
+            )
+        statuses = ["All"] + sorted(
+            history_df["Booking Status"].dropna().unique().tolist()
+        )
+        with filter_status:
+            selected_history_status = st.selectbox(
+                "Filter by Status",
+                statuses,
+                key="history_status_filter",
+            )
+        with filter_search:
+            history_search = st.text_input(
+                "Search Client / Phone",
+                placeholder="Type name or number...",
+                key="history_search",
+            )
+
+        filtered_history = history_df.copy()
+        if selected_history_month != "All":
+            filtered_history = filtered_history[
+                filtered_history["Month"] == selected_history_month
+            ]
+        if selected_history_status != "All":
+            filtered_history = filtered_history[
+                filtered_history["Booking Status"] == selected_history_status
+            ]
+        if history_search:
+            name_match = filtered_history["Client Name"].astype(str).str.contains(
+                history_search,
+                case=False,
+                na=False,
+                regex=False,
+            )
+            phone_match = filtered_history["Phone"].astype(str).str.contains(
+                history_search,
+                case=False,
+                na=False,
+                regex=False,
+            )
+            filtered_history = filtered_history[name_match | phone_match]
+
+        revenue_bookings = filtered_history[
+            filtered_history["Booking Status"] != "Cancelled"
+        ]
+        revenue_values = pd.to_numeric(
+            revenue_bookings["Final Rent (₹)"], errors="coerce"
+        ).fillna(0)
+        total_revenue = float(revenue_values.sum())
+        total_bookings = len(filtered_history)
+        unique_clients = filtered_history["Client ID"].nunique()
+        average_booking_value = (
+            total_revenue / len(revenue_bookings) if not revenue_bookings.empty else 0.0
+        )
+
+        metric_revenue, metric_bookings, metric_clients, metric_average = st.columns(4)
+        metric_revenue.metric("Total Revenue (Filtered)", f"₹{total_revenue:,.0f}")
+        metric_bookings.metric("Total Bookings", f"{total_bookings}")
+        metric_clients.metric("Unique Clients", f"{unique_clients}")
+        metric_average.metric("Avg. Booking Value", f"₹{average_booking_value:,.0f}")
+        st.caption("Cancelled bookings are excluded from revenue and average-value metrics.")
+
+        st.markdown("---")
+        st.subheader("📈 Monthly Revenue Trend")
+        monthly_source = history_df[
+            history_df["Booking Status"] != "Cancelled"
+        ].copy()
+        monthly_source["Final Rent (₹)"] = pd.to_numeric(
+            monthly_source["Final Rent (₹)"], errors="coerce"
+        ).fillna(0)
+        monthly_revenue = (
+            monthly_source.dropna(subset=["Month"])
+            .groupby("Month", as_index=False)["Final Rent (₹)"]
+            .sum()
+        )
+        if monthly_revenue.empty:
+            st.info("Not enough valid booking dates for a monthly revenue chart.")
+        else:
+            st.bar_chart(
+                monthly_revenue.set_index("Month")["Final Rent (₹)"],
+                color="#e11d48",
+            )
+
+        st.subheader(f"📋 Past Clients & Booking History ({len(filtered_history)} records)")
+        st.dataframe(filtered_history, use_container_width=True, hide_index=True)
+
+        excel_buffer = io.BytesIO()
+        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+            filtered_history.to_excel(
+                writer,
+                index=False,
+                sheet_name="Past_Clients",
+            )
+        excel_buffer.seek(0)
+        st.download_button(
+            label="📥 Download Filtered History as Excel (.xlsx)",
+            data=excel_buffer,
+            file_name=f"PS5_Past_Clients_{selected_history_month.replace(' ', '_')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+
+# ==========================================
+# TAB 6: NO-CODE SETTINGS (FOR YOUR FRIEND)
 # ==========================================
 with tab_settings:
     st.subheader("⚙️ Business Settings (Edit Without Any Code)")
